@@ -187,6 +187,12 @@ GPT-SoVITS v5turbo 合成 → 返回 wav
 
 </details>
 
+## 可选：桌面实况（dafeiyu-context）
+
+桌宠知道你在用什么：前台窗口的进程名和标题（只读，不截图、不读文件内容）。第一层把「老大现在在用 Edge……」写进 Agent 的提示词；第二层场景站稳了她自己搭一句，走桌宠的本机 `/say`，不占会话、不吃 token。
+
+这是 DSH 的宿主插件，不在 `setup.ps1` 里，源码在 [`hooks/dsh/dafeiyu-context/`](hooks/dsh/dafeiyu-context/)，装法写在它自己的 [README](hooks/dsh/dafeiyu-context/README.md)：拷到 `%USERPROFILE%\.dsh\plugins\dafeiyu-context\`，把 `cordis.patch.yml` 里的 `<插件完整路径>` 换成桌宠目录，再在 DSH 的 `profiles\desktop\package.json` 里加依赖和 bundle。
+
 ## 实时语音：再多一步
 
 1. 装好 GPT-SoVITS（v2pro 包自带 runtime，别再另外配 Python 环境），确认服务目录里有 `api_v2.py`、`runtime\python.exe`，以及一份用 v5turbo 权重的 `tts_infer_turbo.yaml`。

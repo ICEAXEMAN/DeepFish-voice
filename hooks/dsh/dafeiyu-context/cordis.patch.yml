@@ -1,0 +1,5 @@
+- insert:
+    - id: dafeiyu-context
+      name: '@local/dafeiyu-context'
+      config:
+        apiPath: '<插件完整路径>\api.json'

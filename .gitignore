@@ -76,3 +76,6 @@ voice_calm/
 试听_*.html
 welcome_voice.txt
 大肥鱼_修复与桌面Logo_20261113/
+
+# 插件自带的出厂模板要进仓库（主仓库那份 settings.json 是本机配置，仍然忽略）
+!hooks/dsh/dafeiyu-context/settings.json

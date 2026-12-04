@@ -1,0 +1,27 @@
+{
+    "enabled":  true,
+    "injectContext":  true,
+    "proactive":  true,
+    "sceneDelayMs":  30000,
+    "officeDelayMinMs":  120000,
+    "officeDelayMaxMs":  300000,
+    "otherDelayMs":  420000,
+    "minGapMs":  420000,
+    "sceneDedupeMs":  7200000,
+    "dailyMax":  40,
+    "quietFrom":  0,
+    "quietTo":  8,
+    "maxLines":  3,
+    "maxTokens":  260,
+    "temperature":  1.15,
+    "provider":  "",
+    "model":  "",
+    "blockedApps":  [
+
+                    ],
+    "blockedTitleWords":  [
+
+                          ],
+    "speech":  true,
+    "debugDsh":  false
+}

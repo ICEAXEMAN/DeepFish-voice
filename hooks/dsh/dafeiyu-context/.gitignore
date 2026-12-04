@@ -1,0 +1,7 @@
+# 运行时状态（每个人本机的，不进仓库）
+status.json
+trigger.json
+owner.json
+said.json
+context.log
+*.local.json
