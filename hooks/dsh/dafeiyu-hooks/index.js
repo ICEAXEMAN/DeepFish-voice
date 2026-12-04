@@ -24,6 +24,48 @@ const BEAT_AFTER = 60 * 1000 // 一条命令跑这么久还没完，报一次“
 const SUMMARY_MIN_TURN = 180 * 1000 // 一轮不到 3 分钟、又没有任务清单，就不总结
 const SUMMARY_MIN_CHARS = 60 // 助手这轮说的话太少（寒暄、一问一答）不总结
 const SUMMARY_MAX_INPUT = 3500 // 喂给模型的助手原文上限（取最后这么多字）
+
+// ── A：日语口播的粗检与清洗（2026-12-04）──
+// 去掉〔动作〕、列表/引号等 Markdown 残留，压空白；没有假名就当模型没给日语
+// （日语声线念中文/纯英文会崩）；太长截断。
+function cleanSpeech(raw) {
+  const text = String(raw || '')
+    .split(/\r?\n/u)
+    .map((line) =>
+      line
+        .replace(/〔[^〕]*〕/gu, '')
+        .replace(/^[-*•>#>\s]+/u, '')
+        .replace(/^["'「『]+|["'」』]+$/gu, '')
+        .trim(),
+    )
+    .filter((line) => line && !/^[-—]{2,}$/u.test(line))
+    .join(' ')
+    .replace(/\s+/gu, ' ')
+    .trim()
+  if (!text) return ''
+  if (!/[\u3040-\u30ff]/u.test(text)) return ''
+  return text.slice(0, 160)
+}
+
+// 本地片假名兜底：模型没把英文改成片假名时至少把常见词换掉（读法按日语习惯）。
+const KATAKANA = [
+  [/DeepSeek/giu, 'ディープシーク'],
+  [/GitHub/giu, 'ギットハブ'],
+  [/Live2D/giu, 'ライブツーディー'],
+  [/(?<![A-Za-z])MCP(?![A-Za-z])/gu, 'エムシーピー'],
+  [/(?<![A-Za-z])API(?![A-Za-z])/gu, 'エーピーアイ'],
+  [/(?<![A-Za-z])PC(?![A-Za-z])/gu, 'ピーシー'],
+  [/(?<![A-Za-z])AI(?![A-Za-z])/gu, 'エーアイ'],
+  [/(?<![A-Za-z])GPU(?![A-Za-z])/gu, 'ジーピーユー'],
+  [/(?<![A-Za-z])OK(?![A-Za-z])/gu, 'オーケー'],
+  [/Windows/giu, 'ウィンドウズ'],
+  [/(?<![A-Za-z])JSON(?![A-Za-z])/gu, 'ジェイソン'],
+]
+function latinToKatakana(text) {
+  let out = String(text || '')
+  for (const [pattern, kana] of KATAKANA) out = out.replace(pattern, kana)
+  return out
+}
 const THINK_TIMEOUT = 3 * 60 * 1000 // 收到消息 3 分钟后这一轮还没做完、用户也没再发新消息，算「思考超时」（用户 2026-11-14：30 秒改成 5 分钟又改成 3 分钟，并去掉“没有工具调用”这个条件）
 
 export function apply(ctx, config) {
@@ -261,6 +303,52 @@ export function apply(ctx, config) {
 
   // 会话简报：让模型写一两句「这轮干了什么」+ 对应日语口播，然后让桌宠说出来。
   // 返回 true = 已经说了（就不再发「完成」）；false = 没成，调用方退回原来的收尾台词。
+  // ── B：日语自检（2026-12-04）──
+  // 把 A 之后的句子交给模型校对：助词、时态、敬语一致；英文/产品名要片假名读法、不许留拉丁字母；
+  // 数字按口语念。改不出来就用原句；仍留拉丁字母就本地兜一层片假名，兜完还不行就只打字。
+  async function polishSpeech(jp, route) {
+    const started = Date.now()
+    try {
+      const llm = ctx.get?.('llm')
+      if (!llm) return jp
+      const call = await llm.prepareCall({
+        provider: route.provider,
+        model: route.model,
+        maxTokens: 160,
+        temperature: 0.3,
+      })
+      let out = ''
+      const stream = call.stream({
+        ...call.config,
+        system: [
+          '你是日语口语校对。用户给你一句要念出来的日语口播。',
+          '检查：助词、时态、省略是否自然；敬语别混用（整句要么口语常体、要么统一敬体）；',
+          '英文和产品名必须写成片假名读法（DeepSeek→ディープシーク、GitHub→ギットハブ、MCP→エムシーピー、Windows→ウィンドウズ、API→エーピーアイ、PC→ピーシー、OK→オーケー、Live2D→ライブツーディー），不许留拉丁字母；数字按口语念（3→さん）。',
+          '有错就改写，本来就通顺就原样返回。只输出这一句日语，不要解释、不要引号、不要 Markdown。',
+        ].join(''),
+        messages: [{ role: 'user', content: [{ type: 'text', text: jp }] }],
+        signal: AbortSignal.timeout(15000),
+      })
+      for await (const chunk of stream) if (chunk.type === 'text-delta') out += chunk.text
+      const fixed = cleanSpeech(out)
+      if (!fixed) {
+        void log('简报：日语自检没有可用输出，用原句')
+        return jp
+      }
+      if (/[A-Za-z]{2,}/u.test(fixed)) {
+        const fallback = cleanSpeech(latinToKatakana(fixed))
+        void log(`简报：日语自检仍留拉丁字母，本地兜底「${fixed}」→「${fallback || '(丢弃，只打字)'}」`)
+        return fallback
+      }
+      if (fixed !== jp) void log(`简报：日语自检改写「${jp}」→「${fixed}」（${Date.now() - started}ms）`)
+      else void log(`简报：日语自检通过（${Date.now() - started}ms）`)
+      return fixed
+    } catch (e) {
+      void log(`简报：日语自检失败（${e?.message || e}），用原句`)
+      return jp
+    }
+  }
+
   let summarizing = false
   async function speakSummary(agent, elapsed, planDone) {
     try {
@@ -281,7 +369,8 @@ export function apply(ctx, config) {
       const system = [
         '你是「大肥鱼」，住在用户桌面上的桌宠，说话像朋友收尾时随口一总结。',
         '看下面这一轮：用户要什么、助手做了什么。用中文一两句把这轮干了什么说清楚，像收尾，不要复述细节、不要罗列文件。',
-        '再给一句意思一样的日语口播，自然口语，别堆敬语。',
+        '再给一句意思一样的日语口播：自然口语、别堆敬语；里面的英文和产品名一律写成片假名读法',
+        '（DeepSeek→ディープシーク、GitHub→ギットハブ、MCP→エムシーピー、Windows→ウィンドウズ、API→エーピーアイ、PC→ピーシー、Live2D→ライブツーディー、OK→オーケー），不要留拉丁字母；数字按口语读（3→さん）。',
         '只输出一行 JSON：{"text":"中文","speech":"日语"}。中文不超过 70 字，日语不超过 90 字。不要 Markdown、不要额外解释。',
       ].join('')
       const user = [
@@ -321,8 +410,13 @@ export function apply(ctx, config) {
         if (m) { try { parsed = JSON.parse(m[0]) } catch {} }
       }
       const cn = String(parsed?.text ?? '').trim()
-      const jp = String(parsed?.speech ?? '').trim()
+      const rawJp = String(parsed?.speech ?? '').trim()
       if (!cn) return void log(`简报：模型没给出中文（${text.slice(0, 80)}）`), false
+      // A：粗检清洗（去〔动作〕/符号；没有假名就当没给日语）
+      const jpA = cleanSpeech(rawJp)
+      if (rawJp && !jpA) void log('简报：日语不合格（没有假名），这次只打字')
+      // B：日语自检改写（语法 + 片假名读法），失败就用 A 的原句
+      const jp = jpA ? await polishSpeech(jpA, route) : ''
       await petSay(cn, jp)
       await log(`简报（${route.provider}/${route.model}，${Date.now() - started}ms${jp ? '，带日语口播' : '，只打字'}）：${cn}`)
       return true
