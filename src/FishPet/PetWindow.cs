@@ -1735,6 +1735,13 @@ internal sealed partial class PetWindow : Window
                 }
                 if (args.TryGetProperty("coax_sleep", out var sleep) && sleep.ValueKind is JsonValueKind.True or JsonValueKind.False) settings.CoaxSleep = sleep.GetBoolean();
                 if (args.TryGetProperty("coax_lunch", out var lunch) && lunch.ValueKind is JsonValueKind.True or JsonValueKind.False) settings.CoaxLunch = lunch.GetBoolean();
+                // 两个提醒的时间 + 摇摆强度（上游 2026-11-18，本机 12-04 搬来）：单位/档位写错就报错，让 AI 跟用户说清楚
+                if (args.TryGetProperty("dance_strength", out var strength) && strength.ValueKind == JsonValueKind.String)
+                    settings.DanceStrength = Array.IndexOf(Dance.Strengths, strength.GetString()) >= 0 ? strength.GetString()! : throw new ArgumentException("dance_strength 只能是 soft（柔和）、normal（标准）、strong（激烈）。");
+                if (args.TryGetProperty("sleep_at", out var sleepAt) && sleepAt.ValueKind == JsonValueKind.String)
+                    settings.SleepAt = Alarms.SleepTime(sleepAt.GetString()) ?? throw new ArgumentException("sleep_at 写成 23:45 这样，只能在 22:00–02:00 之间（15 分钟一档）。");
+                if (args.TryGetProperty("lunch_at", out var lunchAt) && lunchAt.ValueKind == JsonValueKind.String)
+                    settings.LunchAt = Alarms.LunchTime(lunchAt.GetString()) ?? throw new ArgumentException("lunch_at 写成 12:00 这样，只能在 11:00–13:30 之间（15 分钟一档）。");
                 // 听到音乐就跳（本机加，2026-11-10）：关掉时顺手把耳朵也收起来，别白跑一个 PowerShell。
                 if (args.TryGetProperty("music_apps", out var apps) && apps.ValueKind == JsonValueKind.String) settings.MusicApps = (apps.GetString() ?? "").Trim();
         // 跟着音乐跳：这两个原本只在工具说明里写着、这里没接，改了不生效（本机修，2026-11-12）
