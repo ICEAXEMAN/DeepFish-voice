@@ -1,4 +1,6 @@
 // 大肥鱼事件转发：把 DSH 的 Agent 事件转发给桌宠，让她按 events.txt 演一小下。
+// 会话简报（本机 2026-12-04 加）：一轮结束、够长（≥3 分钟）或有 ≥2 步清单时，让模型写一两句「这轮干了什么」+
+// 对应的日语口播，直接打桌宠的 /say（实时语音）。失败或不够格就退回原来那句「完成 / 长任务完成」。
 // 不经过模型、不花 token；发不出去静默。事件是 scope-filtered 的（@deepseek-ai/dsh-scope）：
 // agent/* 事件要挂在每个 agent 的 ctx 上（agent.ctx），tools/result、subagent/end 挂在 root ctx。
 // 压缩（/compact、上下文满了自动压）没有自己的 ctx 事件，compaction/* 只写会话日志，
@@ -17,6 +19,11 @@ const THINK_LOAD = 60 * 1000 // 收到消息 1 分钟后这一轮还没做完，
 const PUSH = /\bgit\s+push\b/i
 const BRIEF_GAP = 18 * 1000 // 进度简报：两次步骤简报至少隔这么久，没到点的攒着只说最新的（和 Claude 的 fish_hook.py 一样）
 const BEAT_AFTER = 60 * 1000 // 一条命令跑这么久还没完，报一次“仍在进行”
+// ── 会话简报（本机 2026-12-04 加）：一轮结束、够长/有清单时，让模型用一两句话概括这轮干了什么，
+//    再带一句日语口播走桌宠 /say 说出来（实时语音由 GPT-SoVITS 合成）。不成功就退回原来那句「完成」。
+const SUMMARY_MIN_TURN = 180 * 1000 // 一轮不到 3 分钟、又没有任务清单，就不总结
+const SUMMARY_MIN_CHARS = 60 // 助手这轮说的话太少（寒暄、一问一答）不总结
+const SUMMARY_MAX_INPUT = 3500 // 喂给模型的助手原文上限（取最后这么多字）
 const THINK_TIMEOUT = 3 * 60 * 1000 // 收到消息 3 分钟后这一轮还没做完、用户也没再发新消息，算「思考超时」（用户 2026-11-14：30 秒改成 5 分钟又改成 3 分钟，并去掉“没有工具调用”这个条件）
 
 export function apply(ctx, config) {
@@ -101,6 +108,8 @@ export function apply(ctx, config) {
   const announced = new Set() // 已经喊过开工/继续会话的 agent（同一个 agent 不喊第二次；冷却交给桌宠那边的 events.txt，和 Claude 一样）
   const toolStarts = new Map() // 进度简报（用户 2026-11-16）：callId -> 命令开始的毫秒时间，算耗时用
   const briefs = new Map() // agentId -> { plan, spoken, last, timer, turnPlan }：任务清单和“上次说过的清单”
+  const turnAsk = new Map() // 会话简报：agentId -> 这一轮用户最后说的那句
+  const turnWords = new Map() // 会话简报：agentId -> 这一轮助手的文字（从 assistant-stream 累积，只留尾巴）
   const beats = new Map() // callId -> { timer }：命令的心跳计时器
 
   // ---- 进度简报：接上台词（用户 2026-11-16）。规则、节奏和 Claude 的 fish_hook.py 完全一样 ----
@@ -207,6 +216,126 @@ export function apply(ctx, config) {
     return true
   }
 
+  // 会话简报用：把一条消息压成纯文字（UserMessage 可能是字符串、{text}、或 content 块数组）
+  function messageText(message) {
+    if (!message) return ''
+    if (typeof message === 'string') return message.trim()
+    if (typeof message.text === 'string') return message.text.trim()
+    const content = message.content
+    if (typeof content === 'string') return content.trim()
+    if (Array.isArray(content)) {
+      return content
+        .map((part) => (typeof part === 'string' ? part : part?.type === 'text' ? String(part.text ?? '') : ''))
+        .join('')
+        .trim()
+    }
+    return ''
+  }
+
+  // 跟 dafeiyu-context 一样：配置里没写 provider/model 就跟 DSH 默认模型走
+  function pickRoute() {
+    try {
+      const sel = ctx.get?.('agentDefaultModel')?.currentSelection?.()
+      if (sel?.provider && sel?.model) return { provider: sel.provider, model: sel.model }
+    } catch {}
+    return { provider: 'deepseek-account', model: 'deepseek-flash' }
+  }
+
+  // 直接让桌宠说话（带 speech 就走实时语音）
+  async function petSay(text, speech) {
+    const api = JSON.parse(await readFile(apiPath, 'utf-8'))
+    const res = await fetch(`${api.url}/say`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${api.token}`,
+        'Content-Type': 'application/json',
+        'X-FishTray': '1',
+      },
+      body: JSON.stringify(speech ? { text, speech } : { text }),
+      signal: AbortSignal.timeout(120000),
+    })
+    const body = await res.text()
+    if (!res.ok) throw new Error(`/say ${res.status} ${body.slice(0, 120)}`)
+    return body
+  }
+
+  // 会话简报：让模型写一两句「这轮干了什么」+ 对应日语口播，然后让桌宠说出来。
+  // 返回 true = 已经说了（就不再发「完成」）；false = 没成，调用方退回原来的收尾台词。
+  let summarizing = false
+  async function speakSummary(agent, elapsed, planDone) {
+    try {
+    if (summarizing) return false
+    summarizing = true
+      if (!agent?.id) return false
+      if (typeof isRoot === 'function' && !isRoot(agent)) return false // 子代理不总结
+      const words = (turnWords.get(agent.id) || '').trim()
+      const ask = (turnAsk.get(agent.id) || '').trim()
+      const st = briefs.get(agent.id)
+      const steps = st?.turnPlan && st.plan.length >= 2 ? st.plan.map((p) => p.content).filter(Boolean) : []
+      const worth = elapsed >= SUMMARY_MIN_TURN || steps.length >= 2
+      if (!worth || words.length < SUMMARY_MIN_CHARS) return false
+      const llm = ctx.get?.('llm')
+      if (!llm) return void log('简报：没有 llm 服务，跳过'), false
+      const route = pickRoute()
+      const tail = words.slice(-SUMMARY_MAX_INPUT)
+      const system = [
+        '你是「大肥鱼」，住在用户桌面上的桌宠，说话像朋友收尾时随口一总结。',
+        '看下面这一轮：用户要什么、助手做了什么。用中文一两句把这轮干了什么说清楚，像收尾，不要复述细节、不要罗列文件。',
+        '再给一句意思一样的日语口播，自然口语，别堆敬语。',
+        '只输出一行 JSON：{"text":"中文","speech":"日语"}。中文不超过 70 字，日语不超过 90 字。不要 Markdown、不要额外解释。',
+      ].join('')
+      const user = [
+        ask ? `用户这轮说：${ask}` : '',
+        steps.length ? `这一轮的任务清单：${steps.map((s, i) => `${i + 1}.${s}`).join('；')}` : '',
+        `助手这轮做的/说的（节选）：${tail}`,
+      ].filter(Boolean).join('\n')
+      const started = Date.now()
+      const call = await llm.prepareCall({
+        provider: route.provider,
+        model: route.model,
+        maxTokens: 300,
+        temperature: 0.6,
+      })
+      let text = ''
+      let failure = ''
+      const stream = call.stream({
+        ...call.config,
+        system,
+        messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
+        signal: AbortSignal.timeout(25000),
+      })
+      for await (const chunk of stream) {
+        if (chunk.type === 'text-delta') text += chunk.text
+        else if (chunk.type === 'finish' && chunk.reason) {
+          const kind = chunk.reason.kind
+          if (kind === 'error' || kind === 'aborted') failure = chunk.reason.failure?.message || kind
+        }
+      }
+      if (failure) return void log(`简报：模型失败（${failure}）`), false
+      let parsed = null
+      try {
+        const cleaned = text.replace(/^```(json)?/i, '').replace(/```$/, '').trim()
+        parsed = JSON.parse(cleaned)
+      } catch {
+        const m = text.match(/\{[sS]*\}/)
+        if (m) { try { parsed = JSON.parse(m[0]) } catch {} }
+      }
+      const cn = String(parsed?.text ?? '').trim()
+      const jp = String(parsed?.speech ?? '').trim()
+      if (!cn) return void log(`简报：模型没给出中文（${text.slice(0, 80)}）`), false
+      await petSay(cn, jp)
+      await log(`简报（${route.provider}/${route.model}，${Date.now() - started}ms${jp ? '，带日语口播' : '，只打字'}）：${cn}`)
+      return true
+    } catch (e) {
+      await log(`简报失败：${e?.message || e}`)
+      return false
+    } finally {
+      summarizing = false
+      turnWords.delete(agent?.id)
+      turnAsk.delete(agent?.id)
+    }
+  }
+
   // turn-stopping 的载荷里看得出是用户中止的话 → true。看不出就当正常完成。
   function wasInterrupted(payload) {
     if (!payload || typeof payload !== 'object') return false
@@ -223,6 +352,7 @@ export function apply(ctx, config) {
       actx.on('agent/error', () => { clearThink(agent.id); void sendEvent('出错') })
       actx.on('agent/inbox/inserted', () => {
         turnStart.set(agent.id, Date.now())
+        turnWords.set(agent.id, '') // 会话简报：新一轮，上一轮的助手文字不要了
         briefOfAgent(agent.id).turnPlan = false
         // 新工作区恢复旧会话时不一定有 agent/created；第一次说话补一次开场白（接着旧会话就说「继续会话」）
         if (isRoot(agent) && !announced.has(agent.id)) {
@@ -244,6 +374,18 @@ export function apply(ctx, config) {
           }, THINK_TIMEOUT),
         ])
       })
+      // 会话简报：用户这一轮说了什么（claimed 是消息离开收件箱、真正进入这一轮的时刻）
+      actx.on('agent/inbox/claimed', (payload) => {
+        const text = messageText(payload?.message ?? payload)
+        if (text) turnAsk.set(agent.id, text.slice(0, 800))
+      })
+      // 会话简报：助手这一轮的文字（流式增量，只留最后一段，够写总结就行）
+      actx.on('agent/assistant-stream', (payload) => {
+        const frame = payload?.frame
+        if (frame?.type !== 'text-delta' || typeof frame.text !== 'string') return
+        const next = (turnWords.get(agent.id) || '') + frame.text
+        turnWords.set(agent.id, next.length > SUMMARY_MAX_INPUT * 2 ? next.slice(-SUMMARY_MAX_INPUT * 2) : next)
+      })
       actx.on('agent/turn-stopping', (payload) => {
         clearThink(agent.id)
         const started = turnStart.get(agent.id)
@@ -251,10 +393,14 @@ export function apply(ctx, config) {
         void log(`turn-stopping keys=${payload && typeof payload === 'object' ? Object.keys(payload).join(',') : typeof payload}`)
         if (wasInterrupted(payload)) return void sendEvent('中断')
         const st = briefs.get(agent.id)
-        if (st?.turnPlan && st.plan.length >= 2 && st.plan.every((p) => p.status === 'completed')) {
-          return void log('这一轮的清单全做完了，不再发「完成」')
-        }
-        void sendEvent(started && Date.now() - started > LONG_TASK ? '长任务完成' : '完成')
+        const planDone = !!(st?.turnPlan && st.plan.length >= 2 && st.plan.every((p) => p.status === 'completed'))
+        const elapsed = started ? Date.now() - started : 0
+        // 会话简报：够长或有清单时，让模型写一两句概括 + 日语口播；失败就退回原来那句收尾
+        void (async () => {
+          if (await speakSummary(agent, elapsed, planDone)) return
+          if (planDone) return void log('这一轮的清单全做完了，不再发「完成」')
+          void sendEvent(elapsed > LONG_TASK ? '长任务完成' : '完成')
+        })()
       })
       // 压缩（用户 2026-11-16：和 Claude Code 的 /compact 对齐，台词在 events.txt 里共用）。
       // compaction/start 在整理前同步追加，compaction/summary 是摘要写完，compaction/end 收尾（失败也追加，带 error）。
