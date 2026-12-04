@@ -79,3 +79,6 @@ welcome_voice.txt
 
 # 插件自带的出厂模板要进仓库（主仓库那份 settings.json 是本机配置，仍然忽略）
 !hooks/dsh/dafeiyu-context/settings.json
+
+# 本机加：装新东西前的备份目录，不进仓库
+_备份_*/

@@ -96,7 +96,6 @@ internal sealed partial class PetWindow : Window
     private int returnStage;
     private DateTime returnAt;
     private const double HeadReturnDelay = .5, HeadReturnRate = 1.6, EyeReturnRate = 5;
-    private Rect open;
 
     // Her lines: one at a time, in order; a line of nothing but 〔〕 plays with no bubble.
     private Task lines = Task.CompletedTask;
@@ -173,6 +172,7 @@ internal sealed partial class PetWindow : Window
             // 本机修（2026-11-06）：Windows 默认不让窗口比屏幕大太多（最大跟踪尺寸≈屏幕+边框）。全身体型放到 2 倍时窗口比屏幕还高，
             // 高度被系统压矮约 20%，而画面还是按原高度渲染、被硬塞进矮窗口里，人就显得横向被拉扁。这里把上限放开。
             HwndSource.FromHwnd(handle)?.AddHook(NoWindowSizeLimit);
+            GuardOrder(handle); // 她在窗口里排在哪、任务栏怎么站：PetWindow.Layer.cs（上游 2026-11-28，本机 12-04 搬来）
         };
         Loaded += (_, _) =>
         {
@@ -269,7 +269,6 @@ internal sealed partial class PetWindow : Window
         danceSent.Clear(); // 新渲染器不知道上一轮按住过什么，跳舞的参数要重新发一遍（PetWindow.Dance.cs）
         behavior.Resume(DateTime.UtcNow, settings.IdleSeconds);
         timer.Start();
-        open = default;
         UpdateCut();
     }
 
@@ -886,8 +885,8 @@ internal sealed partial class PetWindow : Window
         image.BeginAnimation(OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(fadeInMs)));
     }
 
-    // A topmost window draws over the taskbar: whatever of her reaches it is not drawn, and clicks there
-    // pass through, so she stands behind it.
+    // 碰到任务栏的那截裁掉，看起来站在任务栏后面（任务栏遮挡开着、没拖着走时；规矩见 PetWindow.Layer.cs）。
+    // 上游 2026-11-28 版：算成 barCut 交给 ApplyBarCut，开关和拖动都归 Layer 管（本机 12-04 搬来）。
     private void UpdateCut()
     {
         if (!IsVisible || test) return;
@@ -898,11 +897,8 @@ internal sealed partial class PetWindow : Window
         double right = work.Right < monitor.Right ? Math.Clamp(work.Right - window.Left, left, window.Width) : window.Width;
         double bottom = work.Bottom < monitor.Bottom ? Math.Clamp(work.Bottom - window.Top, top, window.Height) : window.Height;
         var uncovered = new Rect(left, top, right - left, bottom - top);
-        // 本机改（2026-11-12）：按住左键拖动时不挡，全身盖过任务栏好看全貌；放手后再躲回任务栏后面。
-        if (dragging && dragged) uncovered = new Rect(0, 0, Width, Height);
-        if (uncovered == open) return;
-        open = uncovered;
-        image.Clip = uncovered == new Rect(0, 0, Width, Height) ? null : new RectangleGeometry(uncovered);
+        barCut = uncovered == new Rect(0, 0, Width, Height) ? Rect.Empty : uncovered;
+        ApplyBarCut();
     }
 
     // Her body takes a moment to change while the window changes at once: she goes out, changes unseen, and comes back.
@@ -950,6 +946,7 @@ internal sealed partial class PetWindow : Window
                 }
             }
         }
+        KeepOrder(); // 上游 11-28：置顶、任务栏、系统弹出层的统一守卫（PetWindow.Layer.cs）
         KeepTopmost();
         // Moving the window pushes her body; physics carries that into her hair, skirt and tail.
         // 拖动时按抓点压低这个整体平移：抓点那一头才贴在手上（用户 2026-11-12）
@@ -1723,6 +1720,12 @@ internal sealed partial class PetWindow : Window
                     settings.KeepOnScreen = keepOn.GetBoolean();
                     if (settings.KeepOnScreen) { Clamp(); settings.Left = Left; settings.Top = Top; }
                 }
+                if (args.TryGetProperty("taskbar_cover", out var barCover) && barCover.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    settings.TaskbarCover = barCover.GetBoolean();
+                    nextCoverLook = default;
+                    UpdateCut(); // 马上裁掉（或不裁）任务栏那截
+                }
                 if (args.TryGetProperty("birthday", out var birth) && birth.ValueKind == JsonValueKind.String)
                 {
                     var day = birth.GetString();
@@ -1944,7 +1947,7 @@ internal sealed partial class PetWindow : Window
         voice_enabled = settings.VoiceEnabled,
         voice_pack = settings.VoicePack, voice_count = voicePack?.Count ?? 0,
         tts_enabled = settings.TtsEnabled, tts_url = settings.TtsUrl, tts_speed = settings.TtsSpeed, tts_autostart = settings.TtsAutostart, tts_dir = settings.TtsDir,
-        hide_on_fullscreen = settings.HideOnFullscreen, hidden_for_fullscreen = hiddenForFullscreen && !standby, hidden = standby, hiding, start_hidden = settings.StartHidden, keep_on_screen = settings.KeepOnScreen, follow_mouse = settings.FollowMouse,
+        hide_on_fullscreen = settings.HideOnFullscreen, hidden_for_fullscreen = hiddenForFullscreen && !standby, hidden = standby, hiding, start_hidden = settings.StartHidden, keep_on_screen = settings.KeepOnScreen, follow_mouse = settings.FollowMouse, taskbar_cover = settings.TaskbarCover,
         check_updates = settings.CheckUpdates, coax_sleep = settings.CoaxSleep, coax_lunch = settings.CoaxLunch, birthday = settings.Birthday,
         update = updates.Latest is { } found ? new { current = found.Current, latest = found.Latest, behind = found.Behind, changes = found.Changes, guide = found.Guide } : null,
         idle_seconds = settings.IdleSeconds, position = new { Left, Top }, saying = speech.IsSaying, reaction = behavior.Showing, trouble,

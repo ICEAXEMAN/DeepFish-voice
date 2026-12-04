@@ -38,6 +38,10 @@ internal sealed class Settings
     public int BubbleSeconds { get; set; }
     // Out of the way while something else fills the screen, drawing nothing meanwhile (as the BigBlueFish pet does).
     public bool HideOnFullscreen { get; set; } = true;
+
+    // 任务栏遮挡（上游 2026-11-25 / 11-28，本机 2026-12-04 搬过来）：开 = 碰到任务栏的那截裁掉，看起来站在任务栏后面；
+    // 关 = 她整个人盖在任务栏上面。跟她被拖动时怎么摆无关。
+    public bool TaskbarCover { get; set; } = true;
     // Whether she looks on GitHub for a newer plugin when she starts and twice a day (Updates).
     public bool CheckUpdates { get; set; } = false;
     public bool FollowMouse { get; set; } = true;
