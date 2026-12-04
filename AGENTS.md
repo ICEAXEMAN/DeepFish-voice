@@ -119,6 +119,8 @@ MCP 服务是 `插件\bin\FishPet.Mcp.exe`（stdio，没有参数）。它连上
           args: []
   ```
   插件不能放在 DeepSeek Harness 的工作区里（见第 2 步开头）：那里的程序带着低完整性标签，它拉起的这个服务开不了桌宠，也连不上她，表现是工具一直连不上、大约每分钟重连一次。
+  **补丁必须是「插入」写法。** `cordis.patch.yml` 里每一项要么包在 `- insert:` 下面（新加插件，就像上面这样），要么是去改一条**已经存在**的行（带 `id`、不带 `insert`）。把 `- id: mcp-dafeiyu` 直接写在顶层，DSH 会当成「改一条叫 mcp-dafeiyu 的行」，找不到就警告并跳过：配置文件看着「明明写了」，既不报错也没有工具，桌宠也不会跟着 DSH 起来（2026-12-04 就是这么卡了一整天）。
+  怎么判断：在 DSH 里查 Loader 的 Config 目录（`cordis_inspect` 的 Config，或 Plugins 里的条目列表），里面没有这条 `mcp-dafeiyu`，就说明被跳过了；正确的写法是整条包一层 `- insert:`，下面 `id`、`name`、`config` 各缩进四格。改完**不用重启 DSH**：它会热加载 profile 补丁，几秒内 `FishPet.Mcp.exe` 和桌宠就自己起来；没起来就把这条对照上面的 YAML 再看一遍。
 - DeepSeek Harness 也可以不手改上面那个配置，改用现成的插件包 `插件\hooks\dsh\dafeiyu-mcp`，装法见第 9 步里 DeepSeek Harness 那一条。
 - Cursor 等其他支持 MCP 的 Agent：在它的 MCP 配置里加同样的一条。
 
@@ -286,9 +288,10 @@ def run_tool(name: str, arguments: dict) -> dict:
 
 - **没出现**：看 `get_state` 里的 `trouble`，或 `插件\errors.log`。多半是 SDK 或模型没放对，或者还没跑过 setup.ps1。
 - **平时说话不动，叫她表演才动**：身体说明没进人设，或者改完人设还没重新读。照第 7 步查。
-- **工具一直连不上，桌宠也没出来**：多半是 MCP 服务在受限的权限下运行，开不了桌宠，也打不开和她说话的管道。有两种情况：
+- **工具一直连不上，桌宠也没出来**：多半是 MCP 服务在受限的权限下运行，开不了桌宠，也打不开和她说话的管道。有三种情况：
   - 运行 `icacls 插件\bin\FishPet.Mcp.exe`，有 `Low Mandatory Level` 的，是插件装在了 Agent 的沙箱工作区里（DeepSeek Harness 会给工作区打这个标签）。照第 2 步开头在工作区外面重新拉一份，用不在沙箱里的命令重新跑 setup.ps1，再把 MCP 配置改到新位置的 `bin\FishPet.Mcp.exe`。
   - 没有这个标签，但 Agent 自己用沙箱或受限权限去启动 MCP 服务：要在那个 Agent 的设置里让这个服务不受限地运行，怎么设看它自己的说明。
+  - 权限都没问题（`icacls` 没有低完整性标签、Agent 也没沙箱），但 DSH 那边一直没工具、桌宠也没跟着起来：看 `cordis.patch.yml` 里那条 MCP 补丁是不是少了 `- insert:` 那一层。写成 `- id: mcp-dafeiyu` 直接放顶层，DSH 会当成「改一条不存在的行」直接跳过——配置文件看着没问题、也没有任何报错。补上 `- insert:` 包一层，保存后会热加载，几秒内 `FishPet.Mcp.exe` 和桌宠就起来（2026-12-04 的原因就是这个）。
 - **挪了插件文件夹、重装或换了位置以后，工具又没了**：MCP 配置里写的是完整路径，路径变了就连不上。把配置里的路径改成新位置的 `bin\FishPet.Mcp.exe`（Claude Code：先 `claude mcp remove dafeiyu -s user`，再按第 6 步重新 add；其他 Agent 改它的 MCP 配置）。
 - **想换位置**：让用户直接用鼠标拖她，位置会记住。她可以一半沉到任务栏后面，脸会留在外面。
 - **想卸载**：先 `quit`，从接着它的 AI 的 MCP 配置里删掉 dafeiyu，再删掉整个插件文件夹。
